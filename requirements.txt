@@ -1,4 +1,5 @@
-paper-qa
-litellm
-lmi
-pydantic
+paper-qa>=5.0.0
+litellm>=1.60.0
+httpx>=0.27.0
+numpy>=1.26.0
+pydantic>=2.7.0
