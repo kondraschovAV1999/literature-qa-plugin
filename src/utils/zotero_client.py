@@ -18,7 +18,9 @@ class ZoteroClient:
 
     async def _get(self, path: str, params: dict | None = None):
         url = self.base_url + path.lstrip("/")
-        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False, headers={
+            "Host": "localhost",
+        }, ) as client:
             response = await client.get(url, params=params)
             if response.status_code == 403:
                 raise ZoteroError(

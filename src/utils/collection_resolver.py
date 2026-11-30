@@ -18,7 +18,9 @@ class OllamaEmbedder:
     async def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
+        async with httpx.AsyncClient(timeout=self.timeout, headers={
+            "Host": "localhost",
+        }, ) as client:
             # /api/embed is the current Ollama batch embedding endpoint.
             response = await client.post(
                 f"{self.base_url}/api/embed",
@@ -61,12 +63,12 @@ class CollectionResolver:
     """Ranks collections by cosine similarity and caches their embeddings."""
 
     def __init__(
-        self,
-        embedder: OllamaEmbedder,
-        cache_file: str,
-        min_similarity: float = 0.35,
-        min_margin: float = 0.035,
-        max_candidates: int = 5,
+            self,
+            embedder: OllamaEmbedder,
+            cache_file: str,
+            min_similarity: float = 0.35,
+            min_margin: float = 0.035,
+            max_candidates: int = 5,
     ):
         self.embedder = embedder
         self.cache_file = Path(cache_file)
