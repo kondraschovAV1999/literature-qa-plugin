@@ -14,23 +14,29 @@ class ZoteroClient:
 
     def __init__(self, base_url: str, timeout: float = 30.0):
         self.base_url = base_url.rstrip("/") + "/"
-        self.timeout = timeout
+        self.client = httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            headers={"Host": "localhost:23119"},
+        )
 
     async def _get(self, path: str, params: dict | None = None):
         url = self.base_url + path.lstrip("/")
-        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False, headers={
-            "Host": "localhost",
-        }, ) as client:
-            response = await client.get(url, params=params)
-            if response.status_code == 403:
-                raise ZoteroError(
-                    "Zotero Local API returned 403. Enable Settings → Advanced → "
-                    "'Allow other applications on this computer to communicate with Zotero'."
-                )
-            response.raise_for_status()
-            if not response.content:
-                return None
-            return response.json()
+
+        response = await self.client.get(url, params=params)
+
+        if response.status_code == 403:
+            raise ZoteroError(
+                "Zotero Local API returned 403. Enable Settings → Advanced → "
+                "'Allow other applications on this computer to communicate with Zotero'."
+            )
+
+        response.raise_for_status()
+
+        if not response.content:
+            return None
+
+        return response.json()
 
     async def collections(self) -> list[dict[str, Any]]:
         result = []

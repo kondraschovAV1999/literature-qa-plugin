@@ -18,9 +18,7 @@ class OllamaEmbedder:
     async def embed(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        async with httpx.AsyncClient(timeout=self.timeout, headers={
-            "Host": "localhost",
-        }, ) as client:
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
             # /api/embed is the current Ollama batch embedding endpoint.
             response = await client.post(
                 f"{self.base_url}/api/embed",
