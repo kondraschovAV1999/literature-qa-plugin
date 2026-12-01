@@ -33,11 +33,14 @@ services:
       - OLLAMA_BASE_URL=http://ollama:11434
       - HF_TOKEN=${HF_TOKEN}
       - HUGGING_FACE_HUB_TOKEN=${HF_TOKEN}
+      - ENABLE_VALVE_ENCRYPTION=${ENABLE_VALVE_ENCRYPTION}
       - HF_HOME=/app/backend/data/cache/huggingface
     volumes:
       - open_webui_data:/app/backend/data
-      - ${LITERATURE_HOST_PATH}:/data/literature:ro
-      - ${DATA_HOST_PATH}:/data/paperqa-index
+      - ${ZOTERO_STORAGE_HOST_PATH}:/data/zotero-storage:ro
+      - ${DATA_HOST_PATH}/literature:/data/literature
+      - ${DATA_HOST_PATH}/paperqa-index:/data/paperqa-index
+      - ${DATA_HOST_PATH}/state:/data/state
 
 volumes:
   ollama_shared:
