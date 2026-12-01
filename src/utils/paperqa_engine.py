@@ -33,8 +33,10 @@ def build_settings(
         }]
     }
     embedding_config = {
-        "api_base": embedding_api_base,
-        "api_key": embedding_api_key or "ollama",
+        "kwargs": {
+            "api_base": embedding_api_base,
+            "api_key": embedding_api_key,
+        }
     }
     return Settings(
         verbosity=1,
@@ -63,8 +65,9 @@ def build_settings(
                 paper_directory=Path(paper_directory),
                 index_directory=Path(index_directory),
                 concurrency=1,
+                sync_with_paper_directory=True,
             ),
-            rebuild_index=False,
+            rebuild_index=True,
             timeout=600.0,
             search_count=8,
         ),
