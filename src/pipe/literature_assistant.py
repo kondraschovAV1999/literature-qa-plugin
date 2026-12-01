@@ -3,7 +3,7 @@ title: Zotero + PaperQA2 Literature Assistant
 author: Local Literature RAG
 version: 0.2.0
 description: Self-contained Zotero + PaperQA2 literature assistant with semantic collection matching.
-requirements: paper-qa==2026.8.12, fhlmi<1.0.0, litellm, httpx, numpy, pydantic
+requirements: paper-qa==2026.8.12, fhlmi==0.46.0, litellm, httpx, numpy, pydantic
 """
 
 from __future__ import annotations
