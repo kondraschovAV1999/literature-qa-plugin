@@ -1,15 +1,18 @@
 """
 title: Zotero + PaperQA2 Literature Assistant
 author: Local Literature RAG
-version: 0.1.0
-description: Query selected Zotero collections with PaperQA2; uses attached Zotero tools and semantic collection matching.
-requirements: paper-qa>=5.0.0, litellm, httpx, numpy, pydantic
+version: 0.2.0
+description: Self-contained Zotero + PaperQA2 literature assistant with semantic collection matching.
+requirements: paper-qa==2026.8.12, fhlmi<1.0.0, litellm, httpx, numpy, pydantic
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -17,13 +20,36 @@ import litellm
 from pydantic import BaseModel, Field
 
 from src.utils.collection_resolver import CollectionResolver, OllamaEmbedder
-from src.utils.paperqa_engine import build_settings, ask_literature
+from src.utils.paperqa_engine import ask_literature, build_settings
+from src.utils.scope_orchestrator import ScopeOrchestrator
 from src.utils.zotero_client import ZoteroClient
 from src.utils.zotero_sync import ZoteroSynchronizer
+
+litellm.suppress_debug_info = True
+
+
+class _SecretRedactingFilter(logging.Filter):
+    _TOKEN_RE = re.compile(r"(Bearer\s+[A-Za-z0-9._\-]+|sk-[A-Za-z0-9_\-]{12,})", re.I)
+
+    def __init__(self, secrets: list[str]):
+        super().__init__()
+        self._secrets = [s for s in secrets if s]
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        msg = record.getMessage()
+        redacted = msg
+        for secret in self._secrets:
+            redacted = redacted.replace(secret, "***REDACTED***")
+        redacted = self._TOKEN_RE.sub("***REDACTED***", redacted)
+        if redacted != msg:
+            record.msg, record.args = redacted, ()
+        return True
 
 
 class Pipe:
     class Valves(BaseModel):
+        LOG_LEVEL: str = Field(default="INFO", description="DEBUG, INFO, WARNING, or ERROR.")
+
         # Zotero
         ZOTERO_API_BASE: str = Field(default="http://host.docker.internal:23119/api/")
         ZOTERO_STORAGE_DIR: str = Field(default="/data/zotero-storage")
@@ -37,23 +63,32 @@ class Pipe:
         CATALOG_CACHE: str = "/data/state/collection_embeddings.json"
         CONVERSATION_STATE_DIRECTORY: str = "/data/state/conversations"
 
-        # Orchestration LLM (OpenAI-compatible via LiteLLM)
+        # Orchestration LLM
         ORCHESTRATOR_MODEL: str = "deepseek/deepseek-chat"
         ORCHESTRATOR_API_BASE: str = "https://api.deepseek.com"
-        ORCHESTRATOR_API_KEY: str = ""
+        ORCHESTRATOR_API_KEY: str = Field(
+            default="",
+            json_schema_extra={"input": {"type": "password"}},
+        )
         ORCHESTRATOR_TIMEOUT: int = Field(default=180, ge=10, le=900)
         MAX_TOOL_ITERATIONS: int = Field(default=5, ge=1, le=12)
 
         # PaperQA2 LLM
         PAPERQA_LLM_MODEL: str = "deepseek/deepseek-chat"
         PAPERQA_LLM_API_BASE: str = "https://api.deepseek.com"
-        PAPERQA_LLM_API_KEY: str = ""
+        PAPERQA_LLM_API_KEY: str = Field(
+            default="",
+            json_schema_extra={"input": {"type": "password"}},
+        )
         PAPERQA_TIMEOUT: int = Field(default=300, ge=30, le=1800)
 
         # Embeddings
         EMBEDDING_MODEL: str = "ollama/nomic-embed-text"
         EMBEDDING_API_BASE: str = "http://ollama:11434"
-        EMBEDDING_API_KEY: str = "ollama"
+        EMBEDDING_API_KEY: str = Field(
+            default="",
+            json_schema_extra={"input": {"type": "password"}},
+        )
         RESOLVER_EMBEDDING_MODEL: str = "nomic-embed-text"
         RESOLVER_MIN_SIMILARITY: float = Field(default=0.35, ge=-1, le=1)
         RESOLVER_MIN_MARGIN: float = Field(default=0.035, ge=0, le=1)
@@ -67,240 +102,212 @@ class Pipe:
 
     def __init__(self):
         self.valves = self.Valves()
+        self.logger = logging.getLogger("zotero_paperqa_pipe")
+        self.logger.propagate = False
+        if not self.logger.handlers:
+            handler = logging.StreamHandler()
+            handler.setFormatter(
+                logging.Formatter("%(asctime)s [%(levelname)s] %(name)s - %(message)s")
+            )
+            self.logger.addHandler(handler)
 
-    async def _emit(self, emitter, description: str, done: bool = False):
+    def _configure_logger(self) -> None:
+        level = getattr(logging, self.valves.LOG_LEVEL.upper(), logging.INFO)
+        self.logger.setLevel(level)
+        logging.getLogger("src.utils").setLevel(level)
+        secrets = [
+            self.valves.ORCHESTRATOR_API_KEY,
+            self.valves.PAPERQA_LLM_API_KEY,
+            self.valves.EMBEDDING_API_KEY,
+        ]
+        for handler in self.logger.handlers:
+            handler.filters = [
+                f for f in handler.filters if not isinstance(f, _SecretRedactingFilter)
+            ]
+            handler.addFilter(_SecretRedactingFilter(secrets))
+
+    async def _emit(self, emitter, description: str, done: bool = False) -> None:
         if emitter:
-            await emitter({
-                "type": "status",
-                "data": {"description": description, "done": done},
-            })
+            await emitter({"type": "status", "data": {"description": description, "done": done}})
 
     @staticmethod
-    def _latest_user_message(messages: list[dict]) -> str:
-        for message in reversed(messages):
-            if message.get("role") == "user":
-                content = message.get("content", "")
-                if isinstance(content, str):
-                    return content
-                if isinstance(content, list):
-                    return " ".join(
-                        x.get("text", "") for x in content if isinstance(x, dict)
-                    )
+    def _extract_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return " ".join(x.get("text", "") for x in content if isinstance(x, dict))
         return ""
 
-    def _conversation_id(self, body: dict, chat_id: str = "") -> str:
-        metadata = body.get("metadata") or {}
-        return str(chat_id or metadata.get("chat_id") or "default")
+    @classmethod
+    def _split_latest_user_turn(cls, messages: list[dict]) -> tuple[str, list[dict[str, str]]]:
+        for idx in range(len(messages) - 1, -1, -1):
+            if messages[idx].get("role") == "user":
+                history = [
+                    {"role": m["role"], "content": text}
+                    for m in messages[:idx]
+                    if m.get("role") in {"user", "assistant"}
+                    and (text := cls._extract_text(m.get("content", "")))
+                ]
+                return cls._extract_text(messages[idx].get("content", "")), history
+        return "", []
 
     def _state_path(self, conversation_id: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9_.-]", "_", conversation_id)[:100]
         return Path(self.valves.CONVERSATION_STATE_DIRECTORY) / f"{safe}.json"
 
-    def _load_state(self, conversation_id: str) -> dict:
+    def _load_state(self, conversation_id: str) -> dict[str, Any]:
         path = self._state_path(conversation_id)
         if not path.exists():
             return {}
         try:
             return json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as exc:
+            self.logger.warning("Failed to load state %s: %s", path.name, exc)
             return {}
 
-    def _save_state(self, conversation_id: str, state: dict):
+    def _save_state(self, conversation_id: str, state: dict[str, Any]) -> None:
         path = self._state_path(conversation_id)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
-    async def _call_tool(self, tools: dict, name: str, arguments: dict) -> Any:
-        entry = tools.get(name)
-        if not entry:
-            # Open WebUI prefixes names on collisions; resolve a unique suffix.
-            matches = [(k, v) for k, v in tools.items() if k.endswith("_" + name)]
-            if len(matches) == 1:
-                entry = matches[0][1]
-            else:
-                raise RuntimeError(
-                    f"Required Zotero tool '{name}' is not attached to this Pipe. "
-                    "Attach the Zotero Local Library Tools Function in the model/chat settings."
-                )
-        return await entry["callable"](**arguments)
+    async def pipe(
+        self,
+        body: dict,
+        __event_emitter__=None,
+        __chat_id__: str = "",
+        __task__: str | None = None,
+        __metadata__: dict | None = None,
+    ):
+        self._configure_logger()
+        messages = body.get("messages", [])
+        question, prior_history = self._split_latest_user_turn(messages)
 
-    async def _orchestrate(
-            self, question: str, candidates: list[dict], history: list[dict], tools: dict
-    ) -> dict:
-        tool_specs = [v["spec"] for v in tools.values() if v.get("spec")]
-        # Keep only Zotero tools; unrelated tools may have very large schemas.
-        tool_specs = [
-            s for s in tool_specs
-            if str(s.get("name", "")).startswith("zotero_")
-        ]
-        system = (
-            "You are a research-library scope selector. Select Zotero collections "
-            "for the user's literature question. Use only collection keys supplied "
-            "in the candidate list. You may call zotero_get_collection_items or "
-            "zotero_list_collections to inspect candidates. Do not search the entire "
-            "library unless the user explicitly requests it. Selecting a parent "
-            "collection includes descendants when include_subcollections is true. "
-            "If the question is ambiguous or no candidate fits, ask one concise "
-            "clarification. When ready, return ONLY JSON with this schema: "
-            '{"action":"query"|"clarify","collection_keys":["..."],'
-            '"include_subcollections":true,"reason":"short rationale",'
-            '"clarification":"question if action=clarify"}.'
+        task = (
+            __task__
+            or (__metadata__ or {}).get("task")
+            or (body.get("metadata") or {}).get("task")
         )
-        messages = [{"role": "system", "content": system}]
-        # Preserve a small amount of conversational context, excluding tool blobs.
-        for item in history[-6:]:
-            if item.get("role") in {"user", "assistant"} and isinstance(item.get("content"), str):
-                messages.append({"role": item["role"], "content": item["content"][:5000]})
-        messages.append({
-            "role": "user",
-            "content": (
-                f"Question: {question}\n\nSemantic collection candidates:\n"
-                f"{json.dumps(candidates, ensure_ascii=False)}\n\n"
-                "Choose one or more relevant collections, or ask for clarification."
-            ),
-        })
-
-        for _ in range(self.valves.MAX_TOOL_ITERATIONS):
-            response = await litellm.acompletion(
+        if task or (question.lstrip().startswith("### Task:") and "<chat_history>" in question):
+            resp = await litellm.acompletion(
                 model=self.valves.ORCHESTRATOR_MODEL,
                 api_base=self.valves.ORCHESTRATOR_API_BASE,
                 api_key=self.valves.ORCHESTRATOR_API_KEY or None,
-                timeout=self.valves.ORCHESTRATOR_TIMEOUT,
                 messages=messages,
-                tools=tool_specs or None,
-                tool_choice="auto" if tool_specs else None,
-                temperature=0,
+                timeout=30,
+                temperature=0.3,
             )
-            message = response.choices[0].message
-            calls = getattr(message, "tool_calls", None) or []
-            if not calls:
-                content = message.content or ""
-                match = re.search(r"\{.*\}", content, flags=re.S)
-                if match:
-                    try:
-                        return json.loads(match.group(0))
-                    except json.JSONDecodeError:
-                        pass
-                return {"action": "clarify", "clarification": content or "Which collection should I search?"}
+            return resp.choices[0].message.content or ""
 
-            messages.append(message.model_dump(exclude_none=True))
-            for call in calls:
-                name = call.function.name
-                try:
-                    args = json.loads(call.function.arguments or "{}")
-                    result = await self._call_tool(tools, name, args)
-                    tool_content = json.dumps(result, ensure_ascii=False, default=str)
-                except Exception as exc:
-                    tool_content = json.dumps({"error": str(exc)})
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": call.id,
-                    "name": name,
-                    "content": tool_content[:30000],
-                })
-        return {"action": "clarify",
-                "clarification": "I could not confidently settle the collection scope. Which Zotero collection should I use?"}
-
-    async def pipe(
-            self,
-            body: dict,
-            __tools__: dict = None,
-            __event_emitter__=None,
-            __chat_id__: str = "",
-    ):
-        tools = __tools__ or {}
-        messages = body.get("messages", [])
-        question = self._latest_user_message(messages)
         if not question:
             return "Please provide a literature question."
 
-        await self._emit(__event_emitter__, "Discovering Zotero collections...")
-        client = ZoteroClient(self.valves.ZOTERO_API_BASE)
-        catalog = await client.collection_catalog(self.valves.CATALOG_ITEMS_PER_COLLECTION)
-        if not catalog:
-            return "No Zotero collections were found. Check that Zotero Desktop is running and its Local API is enabled."
+        invocation_id = str(uuid.uuid4())[:8]
+        conversation_id = str(
+            __chat_id__
+            or (__metadata__ or {}).get("chat_id")
+            or (body.get("metadata") or {}).get("chat_id")
+            or "default"
+        )
+        self.logger.info("[%s] Pipe invoked | chat_id=%s | messages=%d", invocation_id, conversation_id, len(messages))
 
-        embedder = OllamaEmbedder(
-            self.valves.EMBEDDING_API_BASE,
-            self.valves.RESOLVER_EMBEDDING_MODEL,
-        )
-        resolver = CollectionResolver(
-            embedder=embedder,
-            cache_file=self.valves.CATALOG_CACHE,
-            min_similarity=self.valves.RESOLVER_MIN_SIMILARITY,
-            min_margin=self.valves.RESOLVER_MIN_MARGIN,
-            max_candidates=self.valves.RESOLVER_MAX_CANDIDATES,
-        )
-        ranked = await resolver.rank(question, catalog)
-        if ranked["status"] == "low":
-            return (
-                "I could not find a sufficiently relevant Zotero collection for this question. "
-                "Please specify a research area or collection, or explicitly ask to search the wider library."
+        async with ZoteroClient(self.valves.ZOTERO_API_BASE) as client:
+            await self._emit(__event_emitter__, "Discovering Zotero collections...")
+            catalog = await client.collection_catalog(
+                max_items_per_collection=self.valves.CATALOG_ITEMS_PER_COLLECTION,
+                include_subcollections=self.valves.INCLUDE_SUBCOLLECTIONS,
+            )
+            if not catalog:
+                return "No Zotero collections were found. Check that Zotero Desktop is running and its Local API is enabled."
+
+            catalog_by_key = {c["key"]: c for c in catalog if c.get("key")}
+            previous = self._load_state(conversation_id)
+            valid_prev_keys = [k for k in previous.get("collection_keys", []) if k in catalog_by_key]
+            previous_scope = (
+                {
+                    "collection_keys": valid_prev_keys,
+                    "collection_names": [catalog_by_key[k].get("name", k) for k in valid_prev_keys],
+                    "include_subcollections": previous.get(
+                        "include_subcollections", self.valves.INCLUDE_SUBCOLLECTIONS
+                    ),
+                }
+                if valid_prev_keys
+                else None
             )
 
-        # Candidate records are restricted to keys actually returned by Zotero.
-        candidate_keys = {x["key"] for x in ranked["candidates"]}
-        conversation_id = self._conversation_id(body, __chat_id__)
-        previous = self._load_state(conversation_id)
-        previous_keys = previous.get("collection_keys", [])
+            resolver = CollectionResolver(
+                embedder=OllamaEmbedder(
+                    self.valves.EMBEDDING_API_BASE,
+                    self.valves.RESOLVER_EMBEDDING_MODEL,
+                ),
+                cache_file=self.valves.CATALOG_CACHE,
+                min_similarity=self.valves.RESOLVER_MIN_SIMILARITY,
+                min_margin=self.valves.RESOLVER_MIN_MARGIN,
+                max_candidates=self.valves.RESOLVER_MAX_CANDIDATES,
+            )
+            ranked = await resolver.rank(question, catalog)
+            if ranked.get("status") == "low" and not previous_scope:
+                return (
+                    "I could not find a sufficiently relevant Zotero collection for this question. "
+                    "Please specify a research area or collection, or explicitly ask to search the wider library."
+                )
 
-        # Reuse prior scope for contextual follow-ups when it remains among the semantic candidates.
-        if previous_keys and not any(
-                x["score"] >= self.valves.RESOLVER_MIN_SIMILARITY
-                for x in ranked["candidates"][:2]
-        ):
-            selected = [k for k in previous_keys if any(c["key"] == k for c in catalog)]
-            decision = {
-                "action": "query",
-                "collection_keys": selected,
-                "include_subcollections": self.valves.INCLUDE_SUBCOLLECTIONS,
-                "reason": "Reusing the previous conversation scope for a follow-up.",
-            }
-        else:
             await self._emit(__event_emitter__, "Resolving the most relevant collections...")
-            decision = await self._orchestrate(question, ranked["candidates"], messages, tools)
-
-        if decision.get("action") != "query":
-            return decision.get("clarification") or (
-                "Which Zotero collection or research area should I search?"
+            orchestrator = ScopeOrchestrator(
+                client=client,
+                model=self.valves.ORCHESTRATOR_MODEL,
+                api_base=self.valves.ORCHESTRATOR_API_BASE,
+                api_key=self.valves.ORCHESTRATOR_API_KEY,
+                timeout=self.valves.ORCHESTRATOR_TIMEOUT,
+                max_iterations=self.valves.MAX_TOOL_ITERATIONS,
+            )
+            decision = await orchestrator.decide(
+                question=question,
+                candidates=ranked.get("candidates", []),
+                catalog=catalog,
+                prior_history=prior_history,
+                previous_scope=previous_scope,
             )
 
-        selected_keys = [
-            key for key in decision.get("collection_keys", [])
-            if key in candidate_keys or any(c.get("key") == key for c in catalog)
-        ]
-        if not selected_keys:
-            return "The collection resolver did not return a valid Zotero collection key. Please clarify the research area."
+            if decision.get("action") != "query":
+                return decision.get("clarification") or "Which Zotero collection or research area should I search?"
 
-        include_subcollections = bool(
-            decision.get("include_subcollections", self.valves.INCLUDE_SUBCOLLECTIONS)
-        )
-        await self._emit(
-            __event_emitter__,
-            f"Synchronizing PDFs from {len(selected_keys)} selected collection(s)...",
-        )
+            selected_keys = [k for k in decision.get("collection_keys", []) if k in catalog_by_key]
+            if not selected_keys:
+                return "The collection resolver did not return a valid Zotero collection key. Please clarify the research area."
 
-        sync_root = Path(self.valves.WORKING_DIRECTORY) / "zotero"
-        # Stable per-scope directory prevents mixing unrelated collection indexes.
-        scope_id = "_".join(sorted(selected_keys))
-        import hashlib
-        scope_hash = hashlib.sha1(scope_id.encode()).hexdigest()[:12]
-        paper_dir = sync_root / scope_hash
-        index_dir = Path(self.valves.INDEX_DIRECTORY) / scope_hash
-
-        synchronizer = ZoteroSynchronizer(
-            client=client,
-            storage_dir=self.valves.ZOTERO_STORAGE_DIR,
-            linked_files_root=self.valves.ZOTERO_LINKED_FILES_ROOT,
-            include_subcollections=include_subcollections,
-        )
-        sync_result = await synchronizer.sync(selected_keys, str(paper_dir))
-        if sync_result["pdf_count"] == 0:
-            return (
-                "The selected Zotero collection(s) contain no accessible PDF attachments. "
-                "Check the Zotero storage mount and linked-file configuration. "
-                f"Manifest: {sync_result['manifest']}"
+            default_sub = (
+                previous_scope["include_subcollections"]
+                if previous_scope
+                else self.valves.INCLUDE_SUBCOLLECTIONS
             )
+            include_sub = bool(decision.get("include_subcollections", default_sub))
+            paperqa_question = (decision.get("standalone_question") or "").strip() or question
+
+            self.logger.info(
+                "[%s] Scope=%s | include_sub=%s | query=%r",
+                invocation_id,
+                selected_keys,
+                include_sub,
+                paperqa_question,
+            )
+
+            await self._emit(__event_emitter__, f"Synchronizing PDFs from {len(selected_keys)} collection(s)...")
+            scope_hash = hashlib.sha1("_".join(sorted(selected_keys)).encode()).hexdigest()[:12]
+            paper_dir = Path(self.valves.WORKING_DIRECTORY) / "zotero" / scope_hash
+            index_dir = Path(self.valves.INDEX_DIRECTORY) / scope_hash
+
+            synchronizer = ZoteroSynchronizer(
+                client=client,
+                storage_dir=self.valves.ZOTERO_STORAGE_DIR,
+                linked_files_root=self.valves.ZOTERO_LINKED_FILES_ROOT,
+                include_subcollections=include_sub,
+            )
+            sync_result = await synchronizer.sync(selected_keys, str(paper_dir))
+            if sync_result["pdf_count"] == 0:
+                return (
+                    "The selected Zotero collection(s) contain no accessible PDF attachments. "
+                    f"Manifest: {sync_result['manifest']}"
+                )
 
         await self._emit(__event_emitter__, "Building or reusing the PaperQA2 index...")
         settings = build_settings(
@@ -318,19 +325,21 @@ class Pipe:
             evidence_k=self.valves.EVIDENCE_K,
             answer_max_sources=self.valves.ANSWER_MAX_SOURCES,
         )
-        await self._emit(__event_emitter__, "Searching papers and evaluating evidence...")
-        answer = await ask_literature(question, settings)
 
-        self._save_state(conversation_id, {
-            "collection_keys": selected_keys,
-            "include_subcollections": include_subcollections,
-            "scope_hash": scope_hash,
-        })
+        await self._emit(__event_emitter__, "Searching papers and evaluating evidence...")
+        answer = await ask_literature(paperqa_question, settings)
+
+        self._save_state(
+            conversation_id,
+            {
+                "collection_keys": selected_keys,
+                "include_subcollections": include_sub,
+                "scope_hash": scope_hash,
+            },
+        )
         await self._emit(__event_emitter__, "Literature search complete.", done=True)
 
-        scope_names = [
-            c.get("name", c["key"]) for c in catalog if c.get("key") in selected_keys
-        ]
+        scope_names = [catalog_by_key[k].get("name", k) for k in selected_keys]
         return (
             f"**Zotero scope:** {', '.join(scope_names)}\n\n"
             f"**PDFs indexed/available:** {sync_result['pdf_count']}\n\n"
